@@ -1,0 +1,17 @@
+# Secrets: API key hanya dikirim saat runtime (--env-file), tidak pernah masuk image
+.env
+.env.*
+!.env.example
+
+# Tidak dibutuhkan di dalam container
+.git/
+.gitignore
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+scripts/
+documentation/
+*.md
