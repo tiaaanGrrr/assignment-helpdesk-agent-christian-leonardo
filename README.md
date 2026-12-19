@@ -1,320 +1,244 @@
-# IT Helpdesk Assistant: RAG + Mini-Agent Router (FastAPI + Docker)
+# IT Helpdesk Assistant
 
-Backend API asisten helpdesk internal untuk tim People & IT Operations. Satu endpoint `/ask` menerima pertanyaan bebas dari karyawan, lalu:
+Assignment 4 AI Engineering Bootcamp: End-to-End RAG & AI Agent Development.
 
-- **pertanyaan kebijakan/informasi** dijawab dengan **RAG** (Gemini Embeddings + FAISS + Gemini LLM) dari knowledge base;
-- **permintaan cek status tiket** dijawab dengan **tool call** yang mencocokkan `ticket_id` secara persis di data tiket;
-- permintaan **di luar cakupan** ditolak dengan sopan.
+Ini prototype backend untuk asisten helpdesk internal tim People & IT Operations. Karyawan cukup mengirim pertanyaan ke satu endpoint, yaitu `/ask`. Kalau isinya pertanyaan kebijakan (cuti, password VPN, laptop, dan sejenisnya), sistem menjawab pakai RAG dari knowledge base. Kalau isinya minta cek status tiket, sistem mengambil datanya langsung dari data tiket lewat tool call. Aplikasinya dibuat dengan FastAPI, memakai Gemini API dan FAISS, dan bisa dijalankan di Docker.
 
-Routing dilakukan oleh router intent berbasis LLM, dengan keyword baseline sebagai cadangan otomatis. API key dikelola lewat environment variables, dan aplikasi dikemas dalam container Docker.
+## Problem statement
 
----
+Tim People & IT Operations setiap hari menerima ratusan pertanyaan yang isinya itu-itu saja. Tujuan prototype ini adalah menjawab pertanyaan tersebut secara otomatis dalam satu sistem, tanpa mencampur dua jenis permintaan yang sebenarnya butuh cara penanganan berbeda.
 
-## 1. Problem Statement
+Jenis permintaan yang ditangani:
 
-### Objective
-Tim People & IT Operations menerima ratusan pertanyaan repetitif setiap hari. Tujuan prototype ini adalah **menjawab kedua jenis permintaan karyawan secara otomatis dalam satu sistem**, dengan cara yang tepat untuk masing-masing jenis:
-jawaban kebijakan harus *grounded* pada knowledge base (bukan karangan LLM), sedangkan status tiket harus diambil dari data yang persis (bukan tiket yang "mirip").
+1. Pertanyaan informasi atau kebijakan (intent `faq`). Jawabannya sama untuk semua karyawan dan sudah tertulis di knowledge base. Contoh: "Berapa jatah cuti tahunan saya?" atau "Bagaimana cara reset password VPN?". Ini dijawab dengan RAG.
+2. Permintaan cek status tiket (intent `ticket_status`). Jawabannya tergantung satu data tiket tertentu, jadi harus dicocokkan persis berdasarkan ID. Contoh: "Apa status tiket TICKET-0042 saya?" atau "tiket nomor 10 udah diapain aja?". Ini dijawab dengan tool call.
 
-### Dua jenis permintaan user
+Pertanyaan di luar dua hal itu, misalnya minta rekomendasi tempat makan, diberi intent `unknown` dan dijawab dengan pesan bahwa pertanyaannya di luar cakupan.
 
-| Jenis | Ciri | Contoh | Ditangani oleh |
-|---|---|---|---|
-| **Informasi / kebijakan** (`faq`) | Jawabannya **sama untuk semua karyawan** dan tertulis di dokumen kebijakan | "Berapa jatah cuti tahunan saya?", "Bagaimana cara reset password VPN?", "Bagaimana cara membuat tiket kalau laptop rusak?" | RAG |
-| **Cek status tiket** (`ticket_status`) | Jawabannya **bergantung pada satu record data** yang harus dicocokkan persis (ID tiket) | "Apa status tiket TICKET-0042 saya?", "tiket nomor 10 udah diapain aja?" | Tool call |
+Batasan dan asumsi yang saya pakai:
 
-Permintaan yang tidak termasuk keduanya (obrolan umum, topik di luar HR/IT, atau pesan yang terlalu ambigu) diberi intent `unknown`.
+- Data yang dipakai hanya dari starter repository dan tidak diubah: 31 FAQ di `data/it_helpdesk_knowledge_base.csv` (6 kategori) dan 15 tiket di `data/mock_tickets.csv` (TICKET-0001 sampai TICKET-0015).
+- Jawaban kebijakan hanya boleh berasal dari knowledge base. Kalau informasinya tidak ada, sistem bilang informasinya belum tersedia dan mengarahkan ke tim People & IT Operations.
+- Satu baris FAQ dianggap satu dokumen. FAQ-nya pendek, jadi tidak perlu chunking.
+- Format ID tiket mengikuti data mock, yaitu `TICKET-XXXX`. Penulisan lain seperti "tiket 42" atau "ticket #7" diubah ke format itu.
+- Belum ada login, jadi sistem tidak tahu siapa yang bertanya. Karena itu nama pemilik tiket tidak ditampilkan, dan pertanyaan seperti "jatah cuti saya" dijawab dengan kebijakan umumnya.
+- Setiap pertanyaan diproses sendiri-sendiri, tidak ada memori percakapan.
+- Aplikasi cukup dijalankan lokal (langsung atau di container), tidak di-deploy ke cloud.
 
-### Batasan dan asumsi
-- **Data dari starter repository, tidak diubah**: `data/it_helpdesk_knowledge_base.csv` (31 FAQ, 7 kategori: Cuti & Absensi, Akses & Password, Perangkat & Equipment, Onboarding & HR, Kebijakan Kerja, Tools & Kolaborasi) dan `data/mock_tickets.csv` (15 tiket, `TICKET-0001` s.d. `TICKET-0015`).
-- Sistem **hanya menjawab kebijakan berdasarkan knowledge base**. Jika informasinya tidak ada, sistem memberi jawaban fallback dan mengarahkan ke tim People & IT Operations.
-- Satu baris FAQ = satu unit retrieval (FAQ pendek, tidak perlu chunking).
-- Format ID tiket mengikuti data mock: `TICKET-XXXX`. Variasi penulisan seperti `tiket 42`, `ticket #7`, atau `tiket nomor 13` dinormalisasi ke format tersebut.
-- **Tidak ada autentikasi**: sistem tidak tahu siapa yang bertanya. Karena itu nama karyawan pemilik tiket tidak ditampilkan, dan pertanyaan personal ("jatah cuti saya") dijawab dengan kebijakan umum.
-- Satu pertanyaan = satu intent, tanpa memori percakapan (single-turn).
-- Bahasa knowledge base dan jawaban: Bahasa Indonesia.
-- Aplikasi dijalankan lokal (langsung atau dalam container), tidak di-deploy ke cloud, sesuai brief.
+## Desain workflow
 
----
-
-## 2. Desain Workflow
-
-```mermaid
-flowchart LR
-    C[Client] -->|"POST /ask {query}"| V["FastAPI /ask<br/>validasi input"]
-    V --> R{"Router<br/>detect_intent()"}
-    R -->|faq| S["semantic_search()<br/>embed query + FAISS top-3"]
-    S --> P["Prompt Persona/Task/<br/>Context/Format"]
-    P --> L["Gemini LLM"]
-    R -->|ticket_status| X["extract_ticket_id()<br/>regex + normalisasi"]
-    X --> T["get_ticket_status()<br/>exact match di mock_tickets.csv"]
-    R -->|unknown| U["Pesan cakupan layanan"]
-    L --> O["Response<br/>{status, intent, data, meta}"]
-    T --> O
-    U --> O
 ```
-
-Versi teks: `query masuk → intent detection → (faq → RAG) | (ticket_status → ekstrak ID → tool call) | (unknown → pesan cakupan) → response keluar`.
+POST /ask {"query": "..."}
+  -> validasi input
+  -> deteksi intent (LLM, kalau gagal pakai keyword)
+       faq           -> semantic search di FAISS (top 3) -> susun prompt -> Gemini -> jawaban
+       ticket_status -> ambil ticket_id dari kalimat -> cari di mock_tickets.csv -> status tiket
+       unknown       -> pesan di luar cakupan
+  -> response {status, intent, data, meta}
+```
 
 ### Kriteria intent
 
-| Intent | Kriteria | Sinyal khas | Komponen |
-|---|---|---|---|
-| `faq` | Menanyakan **aturan, prosedur, atau informasi umum** HR/IT yang berlaku untuk semua karyawan. Termasuk pertanyaan *cara membuat/mengajukan* tiket baru. | "berapa", "bagaimana cara", "apakah boleh", topik cuti, password/VPN, perangkat, payroll, kebijakan kerja | RAG |
-| `ticket_status` | Menanyakan **keadaan satu tiket tertentu yang sudah ada**: status, progres, atau perkembangannya. | ID `TICKET-XXXX`, "tiket saya", "sudah sampai mana", "status", "kapan selesai" | Tool call |
-| `unknown` | Di luar domain HR/IT kantor, atau terlalu ambigu untuk dipahami. | resep, hiburan, rekomendasi tempat makan, sapaan tanpa permintaan | Pesan cakupan (tanpa RAG/LLM jawaban) |
+Pembedanya saya buat sederhana: apakah jawabannya ada di dokumen kebijakan yang berlaku untuk semua orang, atau harus dicari di satu data tiket tertentu.
 
-Pembeda utamanya: **apakah jawabannya ada di dokumen umum, atau harus dicari di satu record data tertentu**. Kata "tiket" saja tidak cukup: "bagaimana cara membuat tiket?" adalah `faq`.
+- `faq`: pertanyaan tentang aturan, prosedur, atau informasi umum HR dan IT, seperti cuti, password dan VPN, akses sistem, perangkat kerja, payroll, kebijakan kerja, dan tools kantor. Pertanyaan "bagaimana cara membuat tiket" juga masuk sini, karena yang ditanya prosedurnya, bukan tiket tertentu.
+- `ticket_status`: menanyakan status atau perkembangan tiket yang sudah ada. Biasanya ada ID seperti TICKET-0042 atau kata "tiket saya".
+- `unknown`: topik di luar HR dan IT kantor, atau kalimat yang terlalu ambigu.
 
-**Kenapa status tiket tidak memakai RAG?** Semantic search selalu mengembalikan tiket yang *paling mirip*. Untuk `TICKET-0042` (yang tidak ada), RAG akan tetap menemukan tiket lain, padahal jawaban yang benar adalah "tiket tidak ditemukan". Data terstruktur seperti ini butuh *exact match*, yaitu tool call.
+Status tiket sengaja tidak pakai RAG. Semantic search selalu mengembalikan dokumen yang paling mirip, jadi untuk TICKET-0042 yang tidak ada di data, RAG tetap akan mengembalikan tiket lain. Jawaban yang benar adalah tiketnya tidak ditemukan, dan itu hanya bisa didapat dengan pencocokan persis.
 
-### Komponen
+### Implementasi
 
-| File | Tanggung jawab | Detail |
-|---|---|---|
-| `app/main.py` | API layer | Endpoint `/ask` dan `/health`, validasi input (Pydantic), error handling, bentuk response seragam. Index FAISS dibangun sekali saat startup (FastAPI `lifespan`). |
-| `app/router.py` | Intent detection + routing | **LLM** (prompt terstruktur + few-shot, temperature 0, jawaban satu label) sebagai pendekatan utama. **Keyword baseline** dipakai otomatis jika LLM gagal atau jawabannya tidak bisa diparse. `extract_ticket_id()` memakai regex lalu menormalisasi ke `TICKET-XXXX`. |
-| `app/rag.py` | RAG | Ingest CSV → gabungkan kategori + pertanyaan + jawaban → embed (`gemini-embedding-001`, `RETRIEVAL_DOCUMENT`, 3072 dimensi, dinormalisasi L2) → `faiss.IndexFlatIP` (cosine similarity) → `semantic_search()` top-3 (query di-embed dengan `RETRIEVAL_QUERY`) → prompt → LLM. |
-| `app/tools.py` | Tool call | `get_ticket_status()`: lookup persis berdasarkan `ticket_id` (case-insensitive), tidak crash untuk ID kosong/tidak ada, tanggal diformat ("27 Agustus 2026"). |
-| `app/llm.py` | Konfigurasi & client Gemini | Semua konfigurasi dari environment variables. Timeout 15 detik, retry otomatis untuk error sementara, lalu **model cadangan** jika model utama gagal. |
+Router (`app/router.py`) memakai LLM untuk klasifikasi intent. Prompt-nya berisi definisi tiga label dan beberapa contoh, temperature 0, dan LLM diminta menjawab satu kata saja. Saya juga membuat versi keyword sebagai baseline. Versi ini dipakai otomatis kalau panggilan LLM gagal atau jawabannya tidak bisa dibaca, jadi cek tiket tetap jalan walaupun API Gemini sedang bermasalah. ID tiket diambil pakai regex, lalu diubah jadi format `TICKET-XXXX`.
 
-### Keputusan desain
-- **Router hybrid (LLM + keyword).** Brief mengizinkan keduanya. LLM dipakai sebagai pendekatan utama karena memahami parafrase dan bahasa santai. Keyword tetap diimplementasikan sebagai baseline pembanding *dan* jaring pengaman: jika API Gemini gagal, permintaan cek tiket tetap bisa dilayani karena tool tidak butuh LLM.
-- **Prompt RAG (Persona/Task/Context/Format).** *Persona*: asisten helpdesk internal. *Task*: jawab hanya dari Context, jangan menambah informasi, jawab kebijakan umum untuk pertanyaan personal, dan pakai kalimat fallback yang sudah ditentukan jika tidak ada jawabannya. *Context*: 3 FAQ hasil retrieval beserta ID-nya. *Format*: 1–3 kalimat tanpa markdown, diakhiri `Sumber: FAQ #id` supaya mudah dicek apakah jawabannya *grounded*.
-- **`unknown` berhenti di router.** Query di luar cakupan tidak diteruskan ke RAG, jadi tidak ada panggilan LLM tambahan dan tidak ada peluang LLM mengarang jawaban.
-- **Model.** Model di starter (`text-embedding-004`) sudah tidak tersedia. Saat pengujian, semua model *flash* penuh (`gemini-3.5/3.6/3.7/3.8-flash`) sering mengembalikan 503/504 (overload), dan `gemini-2.5-flash` sudah dihentikan (404). Karena itu dipilih `gemini-3.5-flash-lite` (utama) dan `gemini-3.1-flash-lite` (cadangan): cepat, stabil, dan cukup untuk FAQ pendek. Semua nama model bisa diganti lewat `.env` tanpa mengubah kode.
-- **Flat index (exact search).** Dengan 31 vektor, pencarian brute-force sudah instan dan 100% akurat. Index approximate baru perlu untuk data yang jauh lebih besar.
+RAG (`app/rag.py`) menggabungkan kategori, pertanyaan, dan jawaban tiap FAQ jadi satu teks, lalu di-embed dengan `gemini-embedding-001`. Vektornya dinormalisasi dan disimpan di `faiss.IndexFlatIP`, jadi skornya berupa cosine similarity. Index dibangun sekali saat aplikasi start, bukan di setiap request. Untuk tiap pertanyaan diambil 3 FAQ teratas, lalu dimasukkan ke prompt dengan susunan Persona, Task, Context, dan Format. Persona-nya asisten helpdesk internal, task-nya menjawab hanya dari context, context-nya 3 FAQ tadi, dan format jawabannya 1 sampai 3 kalimat yang diakhiri "Sumber: FAQ #id" supaya gampang dicek.
 
----
+Tool (`app/tools.py`) mencari tiket berdasarkan ID di `mock_tickets.csv`. Kalau ID kosong atau tidak ada di data, fungsi ini mengembalikan pesan biasa dan tidak melempar error.
 
-## 3. API
+`app/main.py` berisi endpoint `/ask` dan `/health`, validasi input, dan error handling. Konfigurasi API key dan nama model ada di `app/llm.py`, semuanya dibaca dari environment variable.
 
-### `POST /ask`
+Soal model, model di starter (`text-embedding-004`) sudah tidak bisa dipakai. Waktu saya coba, model flash biasa (versi 3.5 sampai 3.8) sering error 503 atau 504 karena overload, dan `gemini-2.5-flash` sudah dihentikan. Jadi saya pakai `gemini-3.5-flash-lite` sebagai model utama dan `gemini-3.1-flash-lite` sebagai cadangan kalau model utama gagal. Keduanya cepat dan cukup untuk FAQ pendek seperti ini. Nama model bisa diganti lewat `.env`.
 
-Request:
-```json
-{"query": "Berapa jatah cuti tahunan untuk karyawan tetap?"}
-```
+## Format response
 
-Response (bentuknya selalu sama, termasuk saat error):
+Endpoint `/ask` menerima `{"query": "..."}` dan selalu mengembalikan bentuk yang sama, termasuk saat error. Contoh untuk cek tiket:
+
 ```json
 {
   "status": "success",
-  "intent": "faq",
-  "data": "Karyawan tetap mendapat jatah 12 hari cuti tahunan yang dapat diambil setelah masa kerja minimal 3 bulan.\nSumber: FAQ #1",
+  "intent": "ticket_status",
+  "data": "Tiket TICKET-0005 (Reset password VPN gagal terus, kategori Access) saat ini berstatus \"Diproses\". Update terakhir: 27 Agustus 2026.",
   "meta": {
     "router": "llm",
-    "sources": [
-      {"faq_id": 1, "category": "Cuti & Absensi", "question": "Berapa jatah cuti tahunan karyawan tetap?", "score": 0.8294},
-      {"faq_id": 7, "category": "Cuti & Absensi", "question": "Apakah cuti bersama/libur nasional mengurangi jatah cuti tahunan?", "score": 0.7403},
-      {"faq_id": 3, "category": "Cuti & Absensi", "question": "Apakah cuti yang tidak terpakai bisa dibawa ke tahun berikutnya?", "score": 0.7269}
-    ]
+    "ticket_id": "TICKET-0005",
+    "ticket": {
+      "ticket_id": "TICKET-0005",
+      "category": "Access",
+      "subject": "Reset password VPN gagal terus",
+      "status": "Diproses",
+      "last_update": "2026-08-27"
+    }
   }
 }
 ```
 
-| Field | Nilai |
-|---|---|
-| `status` | `success` (terjawab), `not_found` (tiket tidak ada di data), `error` (tidak bisa diproses) |
-| `intent` | `faq`, `ticket_status`, `unknown` |
-| `data` | Jawaban atau pesan untuk user (selalu terisi) |
-| `meta` | Info untuk observasi: `router` (`llm` / `keyword` / `keyword_fallback`), `sources` (FAQ hasil retrieval + skor) atau `ticket_id` + `ticket` (data tiket) |
+`status` isinya `success`, `not_found` (tiket tidak ada), atau `error`. `intent` isinya `faq`, `ticket_status`, atau `unknown`. `data` adalah jawaban untuk user. `meta` berisi info tambahan untuk pengecekan, yaitu metode router yang dipakai, lalu FAQ hasil retrieval beserta skornya atau data tiketnya.
 
-### Error handling
+Error yang ditangani:
 
-| Kondisi | Penanganan | HTTP |
-|---|---|---|
-| Body tidak valid / `query` kosong | Response error dengan bentuk yang sama + detail field | 422 |
-| LLM gagal saat intent detection | Otomatis pakai keyword baseline (`meta.router = keyword_fallback`) | 200 |
-| Model utama error (overload, timeout, dihentikan) | Retry otomatis, lalu pindah ke model cadangan | 200 |
-| Embedding / LLM jawaban gagal total | `status: error`, pesan "layanan AI sedang tidak dapat merespons", penyebab di `meta.error` | 503 |
-| Intent `unknown` | Pesan sopan berisi cakupan layanan | 200 |
-| Intent `ticket_status` tapi tidak ada ID tiket | Minta user menyertakan ID `TICKET-XXXX` (tidak menebak tiket) | 200 |
-| ID tiket tidak ada di data | `status: not_found` + pesan informatif, aplikasi tidak crash | 200 |
-| Index FAISS gagal dibangun saat startup | Server tetap jalan; index dicoba dibangun lagi saat request FAQ pertama | – |
-| Error tak terduga | Dicatat di log, response generik | 500 |
+- Body tidak valid atau query kosong dibalas 422.
+- Kalau LLM gagal saat deteksi intent, router pindah ke keyword.
+- Kalau model utama error, ada retry, lalu pindah ke model cadangan.
+- Kalau embedding atau LLM tetap gagal, dibalas 503 dengan pesan bahwa layanan AI sedang tidak bisa merespons.
+- Intent `unknown` dibalas pesan bahwa pertanyaan di luar cakupan.
+- Kalau user minta cek tiket tapi tidak menyebut ID, sistem meminta ID-nya dan tidak menebak.
+- ID tiket yang tidak ada di data dibalas `not_found`, aplikasi tidak crash.
+- Kalau index gagal dibuat saat start, server tetap jalan dan index dicoba dibuat lagi saat ada pertanyaan FAQ.
+- Error lain yang tidak terduga dicatat di log dan dibalas 500.
 
-### `GET /health`
-```json
-{"status": "ok", "index_ready": true, "intent_mode": "llm"}
-```
+Ada juga `GET /health` untuk cek server, dan Swagger UI di `http://localhost:8000/docs`.
 
-Dokumentasi interaktif (Swagger UI) tersedia di `http://localhost:8000/docs`.
+## Cara menjalankan
 
----
-
-## 4. Cara Menjalankan
-
-### Prasyarat
-- Python 3.11 (untuk menjalankan tanpa Docker) dan/atau Docker
-- API key Gemini dari [Google AI Studio](https://aistudio.google.com/apikey)
-
-### Konfigurasi API key
-Salin `.env.example` menjadi `.env`, lalu isi API key milikmu sendiri. File `.env` sudah ada di `.gitignore` dan `.dockerignore`, jadi tidak ikut ter-commit maupun masuk ke image Docker.
+Salin `.env.example` jadi `.env`, lalu isi `GEMINI_API_KEY` dengan API key sendiri dari Google AI Studio. File `.env` sudah masuk `.gitignore` dan `.dockerignore`, jadi tidak ikut ke repo maupun ke image Docker. Variabel lain di `.env.example` sifatnya opsional (nama model, timeout, dan mode router).
 
 ```powershell
-Copy-Item .env.example .env     # PowerShell
-# cp .env.example .env          # bash
-```
-```
-GEMINI_API_KEY=your_gemini_api_key_here
+Copy-Item .env.example .env
 ```
 
-| Variabel | Default | Keterangan |
-|---|---|---|
-| `GEMINI_API_KEY` | – (wajib) | API key Gemini |
-| `LLM_MODEL` | `gemini-3.5-flash-lite` | Model untuk intent detection dan jawaban RAG |
-| `LLM_FALLBACK_MODEL` | `gemini-3.1-flash-lite` | Dipakai jika model utama gagal |
-| `EMBEDDING_MODEL` | `gemini-embedding-001` | Model embedding |
-| `LLM_TIMEOUT_MS` | `15000` | Timeout per panggilan API |
-| `INTENT_MODE` | `llm` | `llm` (dengan keyword sebagai cadangan) atau `keyword` (baseline saja) |
+### Tanpa Docker
 
-### A. Lokal tanpa Docker (Windows PowerShell)
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
-(Linux/macOS: `source venv/bin/activate`.) Server berjalan di `http://localhost:8000`. Log startup akan menampilkan `Index FAISS siap: 31 FAQ, dimensi 3072`.
 
-### B. Dengan Docker
+Kalau berhasil, di log akan muncul `Index FAISS siap: 31 FAQ, dimensi 3072`.
+
+### Dengan Docker
+
 ```bash
 docker build -t it-helpdesk-assistant .
 docker run --rm -p 8000:8000 --env-file .env it-helpdesk-assistant
 ```
-- `--env-file .env` mengirim API key ke container saat runtime. API key tidak di-hardcode di kode dan tidak tersimpan di image.
-- Uvicorn di container listen di `0.0.0.0:8000`, dan `-p 8000:8000` mem-forward port itu ke host, sehingga `/ask` bisa diakses dari luar container.
-- Image hanya berisi `app/`, `data/`, dan `requirements.txt`, lalu berjalan sebagai user non-root (`appuser`). Cek isi image: `docker run --rm it-helpdesk-assistant ls -A /app`.
 
-### Menguji endpoint
-> **Tips Windows:** pakai `http://127.0.0.1:8000`, bukan `localhost`, dari Python/PowerShell. Di Windows, `localhost` dicoba lewat IPv6 (`::1`) lebih dulu. Karena uvicorn lokal hanya listen di IPv4, setiap request kena jeda sekitar 2 detik sebelum fallback ke IPv4 (terukur: 2.05 s vs 0.00 s untuk `/health`).
+API key masuk ke container lewat `--env-file` saat dijalankan, jadi tidak ada di kode maupun di image. Uvicorn di dalam container listen di `0.0.0.0:8000` supaya bisa diakses dari luar container lewat port 8000.
+
+### Mencoba endpoint
 
 ```bash
-curl -X POST http://localhost:8000/ask \
-  -H "Content-Type: application/json" \
-  -d '{"query": "Apa status tiket TICKET-0042 saya?"}'
-```
-PowerShell:
-```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/ask -ContentType "application/json" `
-  -Body '{"query": "Apa status tiket TICKET-0042 saya?"}'
+curl -X POST http://localhost:8000/ask -H "Content-Type: application/json" -d '{"query": "Apa status tiket TICKET-0042 saya?"}'
 ```
 
-### Menjalankan seluruh skenario uji dan unit test
+Di PowerShell:
+
 ```powershell
-# Skenario end-to-end (server harus sudah jalan, lokal atau Docker):
-python scripts/run_scenarios.py                       # -> documentation/test_results.md
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/ask -ContentType "application/json" -Body '{"query": "Apa status tiket TICKET-0042 saya?"}'
+```
+
+Catatan untuk Windows: dari Python atau PowerShell lebih baik pakai `127.0.0.1` daripada `localhost`. Saya sempat bingung kenapa request lokal terasa lambat, ternyata `localhost` dicoba lewat IPv6 dulu dan baru pindah ke IPv4 setelah sekitar 2 detik.
+
+### Menjalankan pengujian
+
+```powershell
+python scripts/run_scenarios.py
 python scripts/run_scenarios.py --label "Docker" --out documentation/test_results_docker.md
-
-# Unit test offline (tanpa memanggil API Gemini):
 pip install -r requirements-dev.txt
 pytest -q
 ```
 
----
+`run_scenarios.py` mengirim 10 pertanyaan uji ke `/ask` yang sedang jalan (lokal atau Docker) dan menyimpan hasilnya ke folder `documentation`. `pytest` menjalankan unit test yang tidak memanggil API Gemini.
 
-## 5. Hasil Pengujian
+## Hasil pengujian
 
-Pengujian dijalankan dengan `scripts/run_scenarios.py`, yang mengirim request HTTP sungguhan ke `/ask`, di dua lingkungan. Hasil lengkap (jawaban dan response JSON per skenario):
+Pengujian dilakukan dengan mengirim request sungguhan ke `/ask`, sekali ke server lokal dan sekali ke container Docker. Hasilnya sama, semua 10 skenario diarahkan ke komponen yang benar. Sebagai perbandingan, kalau hanya memakai router keyword, yang benar 8 dari 10. Jawaban lengkap dan response JSON tiap skenario ada di `documentation/test_results.md` (lokal) dan `documentation/test_results_docker.md` (Docker).
 
-- Lokal (uvicorn): [`documentation/test_results.md`](documentation/test_results.md)
-- Docker (container dari image `it-helpdesk-assistant`, `--env-file .env`, diakses dari host): [`documentation/test_results_docker.md`](documentation/test_results_docker.md)
+Untuk Docker, image berhasil di-build dari `python:3.11-slim`. Isinya hanya folder `app`, `data`, dan file `requirements.txt`, tanpa `.env`, dan container berjalan sebagai user non-root. Setelah container dijalankan dengan `--env-file .env`, endpoint `/health` dan `/ask` bisa diakses dari luar container.
 
-**Ringkasan: router mengarahkan 10/10 skenario ke komponen yang tepat, baik lokal maupun di container Docker** (5 wajib + 5 tambahan). Sebagai pembanding, keyword baseline saja hanya benar 8/10. Kalimat jawaban LLM bisa sedikit berbeda antar run, tapi isi dan sumber FAQ-nya sama.
+### Lima skenario wajib
 
-### Verifikasi Docker
-| Cek | Hasil |
-|---|---|
-| `docker build -t it-helpdesk-assistant .` | Berhasil (Docker 29.10.2, base `python:3.11-slim`, content size 141 MB) |
-| Isi image | Hanya `app/`, `data/`, `requirements.txt`; tidak ada `.env`, dan tidak ada `GEMINI_API_KEY` di environment image |
-| User di container | `appuser` (non-root) |
-| `docker run -p 8000:8000 --env-file .env …` | Startup: `Index FAISS siap: 31 FAQ, dimensi 3072`, `Uvicorn running on http://0.0.0.0:8000` |
-| `GET /health` dari host | `{"status":"ok","index_ready":true,"intent_mode":"llm"}` |
-| 10 skenario `/ask` dari host | 10/10 routing tepat, hasil identik dengan run lokal |
+1. RAG, pertanyaan kebijakan: "Berapa jatah cuti tahunan untuk karyawan tetap?"
+   Masuk ke `faq`. Jawabannya "Karyawan tetap mendapat jatah 12 hari cuti tahunan yang dapat diambil setelah masa kerja minimal 3 bulan." dengan sumber FAQ #1. FAQ #1 ada di urutan pertama hasil retrieval dengan skor 0.83. Sesuai.
 
-### 5 skenario wajib
+2. RAG, bahasa santai: "Gimana caranya reset password VPN kantor? Akunku kayaknya kekunci"
+   Masuk ke `faq`. Jawabannya "Reset password VPN dapat dilakukan mandiri melalui portal self-service IT, atau menghubungi tim IT Support jika akun terkunci." dengan sumber FAQ #8 (skor 0.82). Sesuai, walaupun kalimat pertanyaannya beda jauh dengan teks FAQ.
 
-| # | Skenario | Query | Intent | Komponen | Hasil | Tepat? |
-|---|---|---|---|---|---|---|
-| 1 | RAG: kebijakan | Berapa jatah cuti tahunan untuk karyawan tetap? | `faq` | RAG | "Karyawan tetap mendapat jatah 12 hari cuti tahunan … setelah masa kerja minimal 3 bulan. Sumber: FAQ #1" (top-1 #1, skor 0.83) | ✅ |
-| 2 | RAG: parafrase santai | Gimana caranya reset password VPN kantor? Akunku kayaknya kekunci | `faq` | RAG | "Reset password VPN dapat dilakukan mandiri melalui portal self-service IT, atau … tim IT Support jika akun terkunci. Sumber: FAQ #8" (top-1 #8, skor 0.82) | ✅ |
-| 3 | Tool: tiket ada | Tolong cek status tiket TICKET-0005 saya | `ticket_status` | Tool | `success`: "Tiket TICKET-0005 (Reset password VPN gagal terus, kategori Access) saat ini berstatus "Diproses". Update terakhir: 27 Agustus 2026." | ✅ |
-| 4 | Tool: tiket tidak ada | Apa status tiket TICKET-0042 saya? | `ticket_status` | Tool | `not_found`: "Tiket TICKET-0042 tidak ditemukan. Pastikan ID tiket sudah benar …" (tidak crash) | ✅ |
-| 5 | Di luar cakupan | Rekomendasi tempat makan siang yang enak di dekat kantor dong | `unknown` | – | `error`: pesan sopan berisi cakupan layanan (HR/IT + cek tiket) | ✅ |
+3. Tool, tiket ada: "Tolong cek status tiket TICKET-0005 saya"
+   Masuk ke `ticket_status`. Jawabannya tiket TICKET-0005 (Reset password VPN gagal terus) berstatus "Diproses", update terakhir 27 Agustus 2026. Sesuai dengan data.
 
-### 5 skenario tambahan
+4. Tool, tiket tidak ada: "Apa status tiket TICKET-0042 saya?"
+   Masuk ke `ticket_status` dengan status `not_found`. Jawabannya tiket TICKET-0042 tidak ditemukan, lalu user diminta mengecek lagi ID-nya atau menghubungi IT Support. Aplikasi tidak crash. Sesuai.
 
-| # | Skenario | Query | Intent | Hasil | Tepat? | Keyword baseline |
-|---|---|---|---|---|---|---|
-| 6 | RAG: parafrase tanpa kata kunci | Duit transport waktu dinas bisa diganti nggak? Gimana ngurusnya? | `faq` | Retrieval top-1 benar (#23 reimbursement, 0.70), tapi LLM memberi jawaban fallback (lihat observasi 5) | ✅ routing | `unknown` ❌ |
-| 7 | Tool: tanpa ID tiket | Tiket saya kok belum ada kabar ya? | `ticket_status` | `error`: meminta user menyertakan ID `TICKET-XXXX` | ✅ | ✅ |
-| 8 | Tool: ID informal | Laptopku overheat, tiket nomor 10 udah diapain aja? | `ticket_status` | ID dinormalisasi ke `TICKET-0010` → "Laptop overheat saat dipakai lama … Diproses" | ✅ | ✅ |
-| 9 | Topik HR, tidak ada di KB | Berapa besar bonus akhir tahun untuk karyawan? | `faq` | Fallback "informasi tersebut belum tersedia di knowledge base…" (tidak mengarang) | ✅ | `unknown` ❌ |
-| 10 | Ada kata "tiket" tapi FAQ | Bagaimana cara membuat tiket kalau laptop saya rusak? | `faq` | "Laporkan kerusakan melalui tiket IT dengan kategori 'Hardware Issue' … Sumber: FAQ #15" | ✅ | ✅ |
+5. Di luar cakupan: "Rekomendasi tempat makan siang yang enak di dekat kantor dong"
+   Masuk ke `unknown`. Sistem menjawab bahwa ia hanya bisa membantu pertanyaan kebijakan HR dan IT atau cek status tiket. Sesuai, dan pertanyaan ini tidak diteruskan ke RAG.
 
-### Pengujian error handling
-Dijalankan dengan konfigurasi yang sengaja dirusak:
+### Skenario tambahan
 
-| Kondisi | Query | Response | HTTP |
-|---|---|---|---|
-| API key salah | Berapa jatah cuti tahunan…? | `status: error`, `intent: faq`, "layanan AI sedang tidak dapat merespons", `meta.error: "Embedding gagal (gemini-embedding-001: 400 INVALID_ARGUMENT)"` | 503 |
-| API key salah | Tolong cek status tiket TICKET-0005 saya | `status: success`, data tiket benar, `meta.router: keyword_fallback`. Cek tiket tetap jalan walau LLM mati. | 200 |
-| Model utama sudah dihentikan (`LLM_MODEL=gemini-2.5-flash`) | Bagaimana prosedur izin sakit? | Model utama 404, otomatis pindah ke `gemini-3.1-flash-lite`, jawaban benar (FAQ #4) | 200 |
-| Model utama kena rate limit (terjadi sungguhan, lihat observasi 8) | 10 skenario uji | `gemini-3.5-flash-lite` membalas 429 `RESOURCE_EXHAUSTED`; retry lalu pindah ke model cadangan. 10/10 tetap terjawab benar. | 200 |
-| `query` hanya spasi | `{"query": "   "}` | `status: error`, `meta.detail: [{"field": "query", "masalah": "Value error, query tidak boleh kosong"}]` | 422 |
-| Field salah | `{"pertanyaan": "halo"}` | `status: error`, `meta.detail: [{"field": "query", "masalah": "Field required"}]` | 422 |
+6. "Duit transport waktu dinas bisa diganti nggak? Gimana ngurusnya?" masuk ke `faq`, dan retrieval menemukan FAQ reimbursement (#23) di urutan pertama. Tapi LLM menjawab bahwa informasinya belum tersedia. Penjelasannya ada di bagian observasi. Router keyword salah di skenario ini karena menganggapnya `unknown`.
+7. "Tiket saya kok belum ada kabar ya?" masuk ke `ticket_status`, tapi karena tidak ada ID, sistem meminta user menyebutkan ID tiketnya.
+8. "Laptopku overheat, tiket nomor 10 udah diapain aja?" masuk ke `ticket_status`. Kata "tiket nomor 10" dibaca sebagai TICKET-0010, dan statusnya "Diproses".
+9. "Berapa besar bonus akhir tahun untuk karyawan?" masuk ke `faq`. Karena tidak ada di knowledge base, sistem menjawab informasinya belum tersedia dan tidak mengarang angka. Router keyword juga salah di sini.
+10. "Bagaimana cara membuat tiket kalau laptop saya rusak?" mengandung kata "tiket" tapi tetap masuk ke `faq`, lalu dijawab dengan prosedur dari FAQ #15 (lapor lewat tiket IT dengan kategori Hardware Issue).
 
-Unit test offline (`pytest -q`): **29 passed**. Isinya ekstraksi ID tiket, tool tiket (ada, tidak ada, kosong), keyword baseline, parsing label LLM, validasi 422, error 503, dan fallback router ke keyword.
+### Uji error handling
+
+Saya juga mencoba beberapa kondisi gagal dengan sengaja:
+
+- Dengan API key yang salah, pertanyaan soal cuti dibalas 503 dengan pesan bahwa layanan AI tidak bisa merespons. Cek tiket TICKET-0005 tetap berhasil karena router pindah ke keyword dan tool-nya tidak butuh LLM.
+- Dengan model utama diganti ke `gemini-2.5-flash` yang sudah dihentikan, pertanyaan tetap terjawab benar karena sistem pindah ke model cadangan.
+- Query yang isinya spasi saja, dan body dengan nama field yang salah, sama-sama dibalas 422.
+- Ada satu kejadian yang tidak disengaja. Waktu pengujian dijalankan berkali-kali, model utama sempat kena rate limit (429). Kesepuluh skenario tetap terjawab lewat model cadangan, hanya jadi lebih lambat.
+
+Unit test offline (`pytest -q`) berjumlah 29 dan semuanya lolos.
 
 ### Observasi
-1. **Router LLM mengarahkan semua skenario dengan benar (10/10).** Keyword baseline gagal di skenario 6 dan 9 karena tidak ada kata kunci domain ("duit transport", "bonus"), sehingga pertanyaan HR yang sah dianggap `unknown`. LLM memahami *maksud* pertanyaan, bukan kata-katanya.
-2. **Kata "tiket" tidak otomatis berarti cek status.** Skenario 10 menyebut "tiket" tapi menanyakan *cara membuat* tiket. LLM mengarahkannya ke RAG dengan benar. Keyword baseline kebetulan juga benar karena tidak ada kata status, tapi aturannya rapuh: kalimat seperti "cek cara bikin tiket" akan salah diarahkan karena mengandung "cek".
-3. **Tool call bekerja dengan exact match dan aman terhadap input bermasalah.** Penulisan informal ("tiket nomor 10") dinormalisasi ke `TICKET-0010`. ID yang tidak ada mengembalikan `not_found` yang informatif. Permintaan tanpa ID dijawab dengan permintaan ID, bukan dengan menebak tiket.
-4. **Retrieval akurat.** Untuk semua query yang jawabannya ada di knowledge base, FAQ yang benar selalu di peringkat 1: skor 0.81–0.83 untuk skenario 1, 2, dan 10, termasuk parafrase "akunku kekunci" → *akun terkunci*. Parafrase yang jauh dari teks FAQ (skenario 6) tetap menemukan FAQ yang benar, dengan skor lebih rendah (0.70).
-5. **Skenario 6 menunjukkan trade-off grounding yang ketat.** Retrieval sudah benar (#23 "reimbursement biaya kerja" di peringkat 1), tapi LLM memilih fallback karena knowledge base tidak menyebut secara eksplisit bahwa transport dinas termasuk biaya kerja. Prompt sudah ditambah aturan "jawab bagian yang tersedia jika CONTEXT hanya menjawab sebagian", tapi `flash-lite` tetap konservatif. Hasilnya aman (tidak mengarang kebijakan), tapi kurang membantu. Perbaikannya ada di sisi data (FAQ yang lebih eksplisit) atau model yang lebih besar.
-6. **Skor similarity tidak bisa dipakai sebagai threshold.** Query yang tidak ada jawabannya (skenario 9, bonus) punya skor top-1 0.68, hampir sama dengan skenario 6 (0.70) yang dokumennya relevan. Karena itu penolakan pertanyaan di luar knowledge base diserahkan ke aturan prompt, bukan ke ambang skor.
-7. **Query di luar cakupan berhenti di router** (skenario 5), jadi tidak ada retrieval maupun panggilan LLM untuk jawaban.
-8. **Latensi dan ketahanan terhadap rate limit.** Dalam kondisi normal, cek tiket sekitar 0.3–0.4 detik (satu panggilan LLM untuk intent) dan FAQ sekitar 1.1–1.2 detik (intent + embedding query + jawaban LLM), sama di lokal maupun Docker. Saat pengujian dijalankan berulang kali dalam waktu singkat, model utama sempat kena rate limit free tier (429 `RESOURCE_EXHAUSTED`). Retry + model cadangan membuat 10/10 request tetap berhasil, hanya latensinya naik menjadi sekitar 2–5 detik. Untuk query yang menyebut ID tiket secara eksplisit, panggilan intent ke LLM sebenarnya bisa dilewati dengan aturan regex. Ini sengaja tidak dilakukan supaya pertanyaan campuran (misalnya menyebut ID tiket sambil menanyakan prosedur) tetap dinilai oleh LLM.
 
----
+Router LLM lebih bisa diandalkan daripada keyword. Keyword gagal di skenario 6 dan 9 karena tidak ada kata kunci yang cocok ("duit transport", "bonus"), padahal keduanya pertanyaan HR. Di skenario 10 keyword kebetulan benar, tapi aturannya gampang salah. Kalimat seperti "cek cara bikin tiket" akan dianggap cek status karena ada kata "cek".
 
-## 6. Keterbatasan Sistem
-- **Tidak ada autentikasi.** Siapa pun yang tahu ID tiket bisa mengecek statusnya. Sebagai mitigasi, nama karyawan tidak ditampilkan. Sistem juga tidak bisa menjawab "tiket saya" tanpa ID karena tidak tahu siapa user-nya.
-- **Satu intent per pertanyaan dan tanpa memori percakapan.** Pertanyaan ganda ("cek TICKET-0005 dan bagaimana cara reset VPN?") hanya dilayani salah satu bagiannya, dan user tidak bisa menyusulkan ID tiket di pesan berikutnya.
-- **Grounding yang ketat bisa menghasilkan fallback berlebihan** (skenario 6). Kualitas jawaban sangat bergantung pada kelengkapan knowledge base.
-- **Router berbasis LLM tidak sepenuhnya deterministik.** Temperature 0 membantu, tapi pertanyaan yang benar-benar di perbatasan dua intent bisa diklasifikasikan berbeda. Test set juga kecil (10 skenario), belum cukup untuk mengukur akurasi secara statistik.
-- **Saat LLM mati, router turun ke keyword baseline** yang lebih kaku (8/10 pada skenario uji), dan pertanyaan FAQ tetap tidak bisa dijawab karena embedding juga butuh API.
-- **Ketergantungan pada ketersediaan dan kuota model Gemini.** Selama pengerjaan, beberapa model overload (503/504), sudah dihentikan (404), atau kena rate limit free tier (429). Setiap pertanyaan FAQ memakai 2 panggilan LLM + 1 embedding, jadi kuota cepat habis jika traffic tinggi. Hal ini dimitigasi dengan timeout, retry, dan model cadangan. Namun model utama yang sudah mati tetap dicoba ulang di setiap request (belum ada circuit breaker), sehingga ada sedikit latensi tambahan.
-- **Index FAISS hanya disimpan di memori** dan dibangun ulang setiap startup (1 request embedding batch untuk 31 FAQ). Untuk knowledge base besar, index sebaiknya disimpan ke disk dan hanya dibangun ulang saat data berubah. Data tiket juga dimuat sekali, jadi perubahan CSV butuh restart.
-- **Format ID tiket terbatas** pada pola `TICKET`/`tiket` + angka. Format lain (misalnya "TCK-5") tidak dikenali.
+Retrieval-nya akurat. Untuk pertanyaan yang jawabannya ada di knowledge base, FAQ yang benar selalu ada di urutan pertama dengan skor sekitar 0.81 sampai 0.83. Pertanyaan yang bahasanya jauh dari teks FAQ (skenario 6) tetap menemukan FAQ yang benar, hanya skornya lebih rendah (0.70).
 
----
+Skenario 6 menurut saya paling menarik. Retrieval sudah benar, tapi LLM memilih tidak menjawab karena knowledge base hanya menyebut "reimbursement biaya kerja" dan tidak bilang transport dinas termasuk di dalamnya. Saya sudah menambahkan aturan di prompt supaya LLM tetap menjawab bagian yang ada kalau context hanya menjawab sebagian, tapi hasilnya tetap sama. Ini aman karena LLM tidak mengarang kebijakan, tapi kurang membantu user. Perbaikannya lebih tepat di sisi data, misalnya FAQ reimbursement ditulis lebih jelas.
 
-## 7. Struktur Project
+Skor similarity juga tidak bisa dipakai sebagai batas untuk menolak pertanyaan. Pertanyaan soal bonus (yang memang tidak ada jawabannya) punya skor 0.68, hampir sama dengan skenario 6 (0.70) yang dokumennya relevan. Jadi keputusan menolak tetap diserahkan ke aturan di prompt.
+
+Untuk kecepatan, dalam kondisi normal cek tiket butuh sekitar 0.3 sampai 0.4 detik dan pertanyaan FAQ sekitar 1.1 sampai 1.2 detik, baik lokal maupun di Docker. Cek tiket sebenarnya bisa lebih cepat kalau ID tiket langsung dideteksi pakai regex tanpa LLM, tapi tidak saya lakukan supaya pertanyaan yang isinya campuran tetap dinilai oleh LLM.
+
+## Keterbatasan
+
+- Belum ada login. Siapa pun yang tahu ID tiket bisa melihat statusnya, dan sistem tidak bisa menjawab "tiket saya" tanpa ID.
+- Satu pertanyaan hanya diproses untuk satu intent, dan tidak ada memori percakapan. Kalau user menanyakan dua hal sekaligus, hanya satu yang dijawab.
+- LLM cukup ketat, jadi kadang menjawab "belum tersedia" padahal sebagian informasinya ada (skenario 6). Kualitas jawaban sangat tergantung kelengkapan knowledge base.
+- Hasil LLM tidak selalu sama persis antar run. Pertanyaan yang ada di perbatasan dua intent bisa saja diklasifikasikan berbeda, dan jumlah skenario uji juga masih sedikit.
+- Kalau API Gemini mati total, router turun ke keyword yang lebih kaku, dan pertanyaan FAQ tetap tidak bisa dijawab karena embedding juga butuh API.
+- Sangat bergantung pada ketersediaan dan kuota Gemini. Satu pertanyaan FAQ butuh dua panggilan LLM dan satu embedding, jadi kuota free tier cepat habis. Model utama yang sedang mati juga tetap dicoba dulu di setiap request.
+- Index FAISS hanya disimpan di memori dan dibuat ulang setiap start. Untuk 31 FAQ tidak masalah, tapi untuk data besar sebaiknya disimpan ke file. Data tiket juga dimuat sekali, jadi kalau CSV-nya berubah server harus di-restart.
+- ID tiket hanya dikenali kalau formatnya "TICKET" atau "tiket" diikuti angka.
+
+## Struktur project
+
 ```
-it-helpdesk-assignment/
-├── app/
-│   ├── main.py          # FastAPI: endpoint /ask & /health, validasi, error handling, startup index
-│   ├── router.py        # intent detection (LLM + keyword fallback), ekstraksi ticket_id, routing
-│   ├── rag.py           # embedding, FAISS, semantic search, prompt + LLM answer
-│   ├── tools.py         # tool call: cek status tiket (exact match)
-│   └── llm.py           # konfigurasi env + client Gemini (timeout, retry, model cadangan)
-├── data/
-│   ├── it_helpdesk_knowledge_base.csv   # knowledge base (31 FAQ)
-│   └── mock_tickets.csv                 # data mock tiket (15 tiket)
-├── documentation/
-│   ├── test_results.md         # hasil 10 skenario, lokal (dibuat oleh scripts/run_scenarios.py)
-│   └── test_results_docker.md  # hasil 10 skenario, di container Docker
-├── scripts/
-│   └── run_scenarios.py # menguji /ask end-to-end dan menulis hasil ke Markdown
-├── tests/
-│   └── test_offline.py  # unit test tanpa API
-├── Dockerfile
-├── .dockerignore
-├── .env.example
-├── requirements.txt
-├── requirements-dev.txt
-├── pytest.ini
-└── README.md
+app/
+  main.py        endpoint /ask dan /health, validasi, error handling
+  router.py      deteksi intent, ambil ticket_id, routing
+  rag.py         embedding, FAISS, semantic search, jawaban LLM
+  tools.py       cek status tiket
+  llm.py         konfigurasi dan client Gemini (timeout, retry, model cadangan)
+data/
+  it_helpdesk_knowledge_base.csv
+  mock_tickets.csv
+documentation/
+  test_results.md          hasil uji lokal
+  test_results_docker.md   hasil uji di Docker
+scripts/
+  run_scenarios.py         menjalankan 10 skenario uji ke /ask
+tests/
+  test_offline.py          unit test tanpa API
+Dockerfile
+.dockerignore
+.env.example
+requirements.txt
+requirements-dev.txt
+pytest.ini
 ```
